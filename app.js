@@ -2,7 +2,8 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js').catch(console.error);
 }
 
-// Полный список языков с поддержкой моделей Mozilla / Bergamot
+const MODEL_CACHE_NAME = 'bergamot-models-cache-v1';
+
 const LANGUAGES = [
   { code: 'ru', name: 'Русский' },
   { code: 'en', name: 'Английский' },
@@ -43,7 +44,6 @@ const LANGUAGES = [
   { code: 'fa', name: 'Персидский' }
 ];
 
-// Прямые пары в репозитории Bergamot (все языки в паре с 'en' + редкие прямые пары)
 const DIRECT_BERGAMOT_PAIRS = new Set([
   'es-pt', 'pt-es',
   ...LANGUAGES.filter((l) => l.code !== 'en').flatMap((l) => [`${l.code}-en`, `en-${l.code}`])
@@ -52,32 +52,81 @@ const DIRECT_BERGAMOT_PAIRS = new Set([
 const srcLangSelect = document.getElementById('src-lang');
 const tgtLangSelect = document.getElementById('tgt-lang');
 const swapBtn = document.getElementById('swap-btn');
-const engineModeSelect = document.getElementById('engine-mode');
-const downloadBtn = document.getElementById('download-btn');
 const translateBtn = document.getElementById('translate-btn');
 const stopBtn = document.getElementById('stop-btn');
+const clearCacheBtn = document.getElementById('clear-cache-btn');
 const inputText = document.getElementById('input-text');
 const outputDiv = document.getElementById('output');
 const statusDiv = document.getElementById('status');
 const routeInfo = document.getElementById('route-info');
+const progressWrap = document.getElementById('progress-wrap');
+const progressFill = document.getElementById('progress-fill');
 
-// Заполнение выпадающих списков
-function populateSelects() {
-  for (const lang of LANGUAGES) {
-    srcLangSelect.add(new Option(`${lang.name} (${lang.code})`, lang.code));
-    tgtLangSelect.add(new Option(`${lang.name} (${lang.code})`, lang.code));
+const offlineReadyPairs = new Set();
+
+function setProgress(percent, text) {
+  if (percent === null) {
+    progressWrap.style.display = 'none';
+    progressFill.style.width = '0%';
+  } else {
+    progressWrap.style.display = 'block';
+    progressFill.style.width = `${percent}%`;
   }
-  srcLangSelect.value = 'ru';
-  tgtLangSelect.value = 'fr'; // По умолчанию ставим ru -> fr для демонстрации моста
+  if (text) statusDiv.textContent = text;
 }
-populateSelects();
 
-// --- Клиент Bergamot Web Worker ---
+async function refreshOfflineStatus() {
+  offlineReadyPairs.clear();
+
+  // 1. Предустановленные локальные модели
+  for (const pair of ['en-ru', 'ru-en']) {
+    const [src, tgt] = pair.split('-');
+    try {
+      const resp = await fetch(`./models/${pair}/model.${src}${tgt}.intgemm.alphas.bin`, { method: 'HEAD' });
+      if (resp.ok && !resp.headers.get('content-type')?.includes('text/html')) {
+        offlineReadyPairs.add(pair);
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 2. Модели из Cache API
+  if ('caches' in window) {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const keys = await cache.keys();
+      for (const req of keys) {
+        const match = req.url.match(/model\.([a-z]{2})([a-z]{2})\.intgemm\.alphas\.bin/);
+        if (match) {
+          offlineReadyPairs.add(`${match[1]}-${match[2]}`);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  const prevSrc = srcLangSelect.value || 'ru';
+  const prevTgt = tgtLangSelect.value || 'en';
+
+  srcLangSelect.innerHTML = '';
+  tgtLangSelect.innerHTML = '';
+
+  for (const lang of LANGUAGES) {
+    const canSrc = lang.code === 'en' ? offlineReadyPairs.size > 0 : offlineReadyPairs.has(`${lang.code}-en`);
+    const canTgt = lang.code === 'en' ? offlineReadyPairs.size > 0 : offlineReadyPairs.has(`en-${lang.code}`);
+    srcLangSelect.add(new Option(`${canSrc ? '✓ ' : ''}${lang.name} (${lang.code})`, lang.code));
+    tgtLangSelect.add(new Option(`${canTgt ? '✓ ' : ''}${lang.name} (${lang.code})`, lang.code));
+  }
+
+  srcLangSelect.value = prevSrc;
+  tgtLangSelect.value = prevTgt;
+  updateRoutePreview();
+}
+
 class BergamotClient {
   constructor() {
     this.worker = null;
     this.pending = new Map();
     this.msgId = 0;
+    this.onProgress = null;
   }
 
   _ensureWorker() {
@@ -86,7 +135,7 @@ class BergamotClient {
     this.worker.onmessage = (e) => {
       const { id, type, pair, file, percent, result, error } = e.data;
       if (type === 'progress') {
-        statusDiv.textContent = `Скачивание модели [${pair}] (${file}): ${percent}%`;
+        if (this.onProgress) this.onProgress(pair, file, percent);
         return;
       }
       const req = this.pending.get(id);
@@ -94,6 +143,10 @@ class BergamotClient {
       this.pending.delete(id);
       if (error) req.reject(new Error(error));
       else req.resolve(result);
+    };
+    this.worker.onerror = (e) => {
+      for (const [, req] of this.pending) req.reject(new Error(e.message || 'Worker error'));
+      this.pending.clear();
     };
   }
 
@@ -106,12 +159,17 @@ class BergamotClient {
     });
   }
 
-  loadModel(from, to) {
-    return this._call('loadModel', { from, to });
+  async ensureModel(from, to) {
+    await this._call('loadModel', { from, to });
+    offlineReadyPairs.add(`${from}-${to}`);
   }
 
   translateSentences(from, to, texts) {
     return this._call('translate', { from, to, texts });
+  }
+
+  clearCache() {
+    return this._call('clearCache', {});
   }
 }
 
@@ -129,80 +187,60 @@ async function isNativePairAvailable(src, tgt) {
   }
 }
 
-/**
- * Построение маршрута перевода:
- * Возвращает массив шагов, например:
- * - прямой: [{ from: 'ru', to: 'en' }]
- * - через мост: [{ from: 'ru', to: 'en' }, { from: 'en', to: 'fr' }]
- */
 async function buildTranslationPlan(src, tgt) {
   if (src === tgt) return { engine: 'same', steps: [] };
 
-  const mode = engineModeSelect.value;
-
-  // 1. Проверяем нативный API браузера
-  if (mode === 'native' || mode === 'auto') {
-    if (await isNativePairAvailable(src, tgt)) {
-      return { engine: 'native', steps: [{ from: src, to: tgt }] };
-    }
-    // Проверяем мост через английский в нативном API
-    if (src !== 'en' && tgt !== 'en' &&
-        (await isNativePairAvailable(src, 'en')) &&
-        (await isNativePairAvailable('en', tgt))) {
-      return { engine: 'native', steps: [{ from: src, to: 'en' }, { from: 'en', to: tgt }] };
-    }
-    if (mode === 'native') {
-      throw new Error(`Встроенный API браузера не поддерживает пару ${src} → ${tgt}`);
-    }
+  if (await isNativePairAvailable(src, tgt)) {
+    return { engine: 'native', steps: [{ from: src, to: tgt }] };
+  }
+  if (src !== 'en' && tgt !== 'en' &&
+      (await isNativePairAvailable(src, 'en')) &&
+      (await isNativePairAvailable('en', tgt))) {
+    return { engine: 'native', steps: [{ from: src, to: 'en' }, { from: 'en', to: tgt }] };
   }
 
-  // 2. Маршрут для Bergamot WASM
-  const directKey = `${src}-${tgt}`;
-  if (DIRECT_BERGAMOT_PAIRS.has(directKey)) {
+  if (DIRECT_BERGAMOT_PAIRS.has(`${src}-${tgt}`)) {
     return { engine: 'bergamot', steps: [{ from: src, to: tgt }] };
   }
-
-  // Собираем мост через английский (src -> en -> tgt)
   if (src !== 'en' && tgt !== 'en' &&
       DIRECT_BERGAMOT_PAIRS.has(`${src}-en`) &&
       DIRECT_BERGAMOT_PAIRS.has(`en-${tgt}`)) {
     return {
       engine: 'bergamot',
-      steps: [
-        { from: src, to: 'en' },
-        { from: 'en', to: tgt }
-      ]
+      steps: [{ from: src, to: 'en' }, { from: 'en', to: tgt }]
     };
   }
 
-  throw new Error(`Нет доступных моделей для построения маршрута ${src} → ${tgt}`);
+  throw new Error(`Маршрут ${src} → ${tgt} не поддерживается.`);
 }
 
-// Обновление плашки с маршрутом при смене языков
 async function updateRoutePreview() {
   const src = srcLangSelect.value;
   const tgt = tgtLangSelect.value;
 
   if (src === tgt) {
-    routeInfo.textContent = 'Маршрут: исходный и целевой языки совпадают';
+    routeInfo.textContent = 'Языки совпадают';
     return;
   }
 
   try {
     const plan = await buildTranslationPlan(src, tgt);
-    const engineLabel = plan.engine === 'native' ? 'Встроенный API' : 'Bergamot WASM';
-    const pathStr = plan.steps.length === 1
-      ? `${src} → ${tgt} (прямой)`
-      : `${src} → en → ${tgt} (через английский мост)`;
-    routeInfo.textContent = `Маршрут: ${pathStr} | Движок: ${engineLabel}`;
+    const isAllOffline = plan.engine === 'bergamot' &&
+      plan.steps.every((s) => offlineReadyPairs.has(`${s.from}-${s.to}`));
+
+    const pathStr = plan.steps.length === 1 ? `${src} → ${tgt}` : `${src} → en → ${tgt} (мост)`;
+    const statusTag = plan.engine === 'native'
+      ? 'Встроенный API'
+      : (isAllOffline ? '✓ Готово офлайн' : '↓ Скачается автоматически');
+
+    routeInfo.textContent = `${pathStr} • ${statusTag}`;
   } catch (e) {
-    routeInfo.textContent = `Маршрут недоступен: ${e.message}`;
+    routeInfo.textContent = e.message;
   }
 }
 
 srcLangSelect.addEventListener('change', updateRoutePreview);
 tgtLangSelect.addEventListener('change', updateRoutePreview);
-engineModeSelect.addEventListener('change', updateRoutePreview);
 
 swapBtn.addEventListener('click', () => {
   const temp = srcLangSelect.value;
@@ -211,66 +249,32 @@ swapBtn.addEventListener('click', () => {
   updateRoutePreview();
 });
 
-updateRoutePreview();
-
-// Разбивка длинного текста на абзацы и предложения
-function parseTextBlocks(text, srcLang) {
-  const segmenter = new Intl.Segmenter(srcLang, { granularity: 'sentence' });
-  const parts = text.split(/(\r?\n+)/);
-
-  return parts.map((part) => {
-    if (/^\r?\n+$/.test(part) || part.trim() === '') {
-      return { isSeparator: true, text: part };
-    }
-    const sentences = Array.from(segmenter.segment(part), (s) => s.segment.trim()).filter(Boolean);
-    return { isSeparator: false, sentences };
-  });
-}
-
-// --- 1. Автоскачивание всех моделей маршрута (1 или 2 модели для моста) ---
-downloadBtn.addEventListener('click', async () => {
-  const src = srcLangSelect.value;
-  const tgt = tgtLangSelect.value;
-  if (src === tgt) return;
-
-  downloadBtn.disabled = true;
-  translateBtn.disabled = true;
-
+clearCacheBtn.addEventListener('click', async () => {
   try {
-    const plan = await buildTranslationPlan(src, tgt);
-
-    for (let i = 0; i < plan.steps.length; i++) {
-      const step = plan.steps[i];
-      const stepLabel = `Шаг ${i + 1}/${plan.steps.length} (${step.from} → ${step.to})`;
-
-      if (plan.engine === 'native') {
-        const key = `${step.from}-${step.to}`;
-        nativeSessions[key] = await Translator.create({
-          sourceLanguage: step.from,
-          targetLanguage: step.to,
-          monitor(m) {
-            m.addEventListener('downloadprogress', (e) => {
-              const pct = e.total ? Math.round((e.loaded / e.total) * 100) : Math.round(e.loaded * 100);
-              statusDiv.textContent = `${stepLabel}: загрузка системного пакета ${pct}%`;
-            });
-          }
-        });
-      } else {
-        statusDiv.textContent = `${stepLabel}: проверка и автозагрузка модели Bergamot...`;
-        await bergamot.loadModel(step.from, step.to);
-      }
+    await bergamot.clearCache();
+    if ('caches' in window) {
+      await caches.delete(MODEL_CACHE_NAME);
     }
-
-    statusDiv.textContent = `Готово! Все пакеты для маршрута (${plan.steps.map(s => `${s.from}→${s.to}`).join(', ')}) сохранены офлайн.`;
-  } catch (err) {
-    statusDiv.textContent = `Ошибка загрузки: ${err.message}`;
-  } finally {
-    downloadBtn.disabled = false;
-    translateBtn.disabled = false;
+    await refreshOfflineStatus();
+    setProgress(null, 'Кэш скачанных моделей очищен.');
+  } catch (e) {
+    setProgress(null, `Ошибка очистки кэша: ${e.message}`);
   }
 });
 
-// Выполнение одного шага перевода для массива предложений
+function parseTextBlocks(text, srcLang) {
+  const segmenter = new Intl.Segmenter(srcLang, { granularity: 'sentence' });
+  return text.split(/(\r?\n+)/).map((part) => {
+    if (/^\r?\n+$/.test(part) || part.trim() === '') {
+      return { isSeparator: true, text: part };
+    }
+    return {
+      isSeparator: false,
+      sentences: Array.from(segmenter.segment(part), (s) => s.segment.trim()).filter(Boolean)
+    };
+  });
+}
+
 async function executeStep(engine, step, sentences, signal) {
   if (engine === 'native') {
     const key = `${step.from}-${step.to}`;
@@ -278,7 +282,13 @@ async function executeStep(engine, step, sentences, signal) {
       nativeSessions[key] = await Translator.create({
         sourceLanguage: step.from,
         targetLanguage: step.to,
-        signal
+        signal,
+        monitor(m) {
+          m.addEventListener('downloadprogress', (e) => {
+            const pct = e.total ? Math.round((e.loaded / e.total) * 100) : Math.round(e.loaded * 100);
+            setProgress(pct, `Загрузка системного пакета (${key}): ${pct}%`);
+          });
+        }
       });
     }
     const out = [];
@@ -288,11 +298,11 @@ async function executeStep(engine, step, sentences, signal) {
     }
     return out;
   } else {
+    await bergamot.ensureModel(step.from, step.to);
     return await bergamot.translateSentences(step.from, step.to, sentences);
   }
 }
 
-// --- 2. Перевод длинных текстов (прямой или через мост) ---
 translateBtn.addEventListener('click', async () => {
   const text = inputText.value;
   if (!text.trim()) return;
@@ -311,29 +321,48 @@ translateBtn.addEventListener('click', async () => {
   activeAbortController = new AbortController();
   const signal = activeAbortController.signal;
 
+  bergamot.onProgress = (pair, file, percent) => {
+    setProgress(percent, `Автозагрузка пакета [${pair}] (${file}): ${percent}%`);
+  };
+
   try {
     const plan = await buildTranslationPlan(src, tgt);
+
+    for (let i = 0; i < plan.steps.length; i++) {
+      if (signal.aborted) break;
+      const step = plan.steps[i];
+      if (plan.engine === 'bergamot' && !offlineReadyPairs.has(`${step.from}-${step.to}`)) {
+        setProgress(5, `Подготовка модели ${step.from} → ${step.to} (${i + 1}/${plan.steps.length})...`);
+        await bergamot.ensureModel(step.from, step.to);
+      }
+    }
+
+    if (signal.aborted) {
+      setProgress(null, 'Перевод остановлен.');
+      return;
+    }
+
+    await refreshOfflineStatus();
+    setProgress(null, 'Выполняется перевод...');
+
     const blocks = parseTextBlocks(text, src);
     let completedText = '';
 
     for (const block of blocks) {
       if (signal.aborted) break;
-
       if (block.isSeparator) {
         completedText += block.text;
         outputDiv.textContent = completedText;
         continue;
       }
 
-      // Прогоняем предложения абзаца через все шаги маршрута (например, ru -> en, затем en -> fr)
       let currentSentences = block.sentences;
       for (let sIdx = 0; sIdx < plan.steps.length; sIdx++) {
         if (signal.aborted) break;
         const step = plan.steps[sIdx];
-        statusDiv.textContent = plan.steps.length > 1
-          ? `Перевод через мост: шаг ${sIdx + 1}/${plan.steps.length} (${step.from} → ${step.to})...`
-          : `Перевод (${step.from} → ${step.to})...`;
-
+        if (plan.steps.length > 1) {
+          statusDiv.textContent = `Перевод через мост: шаг ${sIdx + 1}/${plan.steps.length} (${step.from} → ${step.to})...`;
+        }
         currentSentences = await executeStep(plan.engine, step, currentSentences, signal);
       }
 
@@ -342,10 +371,14 @@ translateBtn.addEventListener('click', async () => {
       outputDiv.textContent = completedText;
     }
 
-    statusDiv.textContent = signal.aborted ? 'Перевод остановлен.' : 'Перевод завершён (100% офлайн).';
+    setProgress(null, signal.aborted ? 'Перевод остановлен.' : 'Готово (модели сохранены в офлайн-кэш).');
   } catch (err) {
-    statusDiv.textContent = err.name === 'AbortError' ? 'Перевод остановлен.' : `Ошибка: ${err.message}`;
+    const msg = !navigator.onLine
+      ? 'Нет подключения к интернету для скачивания новой языковой модели.'
+      : `Ошибка: ${err.message}`;
+    setProgress(null, err.name === 'AbortError' ? 'Перевод остановлен.' : msg);
   } finally {
+    bergamot.onProgress = null;
     translateBtn.disabled = false;
     stopBtn.disabled = true;
     activeAbortController = null;
@@ -355,3 +388,5 @@ translateBtn.addEventListener('click', async () => {
 stopBtn.addEventListener('click', () => {
   if (activeAbortController) activeAbortController.abort();
 });
+
+refreshOfflineStatus();

@@ -1,11 +1,12 @@
 // bergamot.wrapper.js — поддержка автоскачивания, Cache API и всех пар Bergamot
 
 const MODEL_CACHE_NAME = 'bergamot-models-cache-v1';
-const REMOTE_MIRROR = 'https://huggingface.co';
+const REMOTE_BASE = 'https://huggingface.co/midudev/firefox-translations/resolve/main';
 
 let wasmModule = null;
 let service = null;
 const loadedModels = new Map();
+let lastAbortId = 0;
 
 self.Module = {
   locateFile(path) {
@@ -65,6 +66,11 @@ const readyPromise = new Promise((resolve) => {
   }
 });
 
+function looksLikeHtml(response) {
+  const ct = response.headers.get('content-type') || '';
+  return ct.includes('text/html');
+}
+
 /**
  * Умная загрузка файла модели с проверкой 3 источников:
  * 1. Локальная папка ./models/{pair}/{filename}
@@ -73,32 +79,38 @@ const readyPromise = new Promise((resolve) => {
  */
 async function fetchModelBinary(pairFolder, filename, onProgress) {
   const localUrl = `./models/${pairFolder}/${filename}`;
-  const remoteUrl = `${REMOTE_MIRROR}/${pairFolder}/${filename}`;
+  const remoteUrl = `${REMOTE_BASE}/${pairFolder}/${filename}`;
 
-  // 1. Проверяем локальную папку ./models/
+  // 1. Локальная папка ./models/
   try {
     const localResp = await fetch(localUrl);
-    if (localResp.ok) {
+    if (localResp.ok && !looksLikeHtml(localResp)) {
       const buf = await localResp.arrayBuffer();
-      // Убеждаемся, что сервер не вернул HTML-заглушку 404
-      if (buf.byteLength > 1000 && !localResp.headers.get('content-type')?.includes('text/html')) {
+      if (buf.byteLength > 1000) {
+        if (onProgress) onProgress(filename, 100);
         return new Uint8Array(buf);
       }
     }
-  } catch { /* Идём дальше в кэш/сеть */ }
+  } catch { /* идём дальше */ }
 
-  // 2. Проверяем Cache API
+  // 2. Cache API
   const cache = await caches.open(MODEL_CACHE_NAME);
   const cachedResp = await cache.match(remoteUrl);
   if (cachedResp) {
     const buf = await cachedResp.arrayBuffer();
-    return new Uint8Array(buf);
+    if (buf.byteLength > 1000) {
+      if (onProgress) onProgress(filename, 100);
+      return new Uint8Array(buf);
+    }
   }
 
-  // 3. Скачиваем из интернета с потоковым подсчётом процентов
-  const netResp = await fetch(remoteUrl);
+  // 3. Скачивание из сети
+  const netResp = await fetch(remoteUrl, { cache: 'no-store' });
   if (!netResp.ok) {
     throw new Error(`Файл ${pairFolder}/${filename} не найден на сервере (HTTP ${netResp.status})`);
+  }
+  if (looksLikeHtml(netResp)) {
+    throw new Error(`Сервер вернул HTML вместо файла ${pairFolder}/${filename}`);
   }
 
   const total = Number(netResp.headers.get('content-length')) || 0;
@@ -123,11 +135,11 @@ async function fetchModelBinary(pairFolder, filename, onProgress) {
     offset += chunk.length;
   }
 
-  // Сохраняем скачанный бинарник в Cache API для 100% офлайна в будущем
   await cache.put(remoteUrl, new Response(fullBytes, {
     headers: { 'Content-Type': 'application/octet-stream' }
   }));
 
+  if (onProgress) onProgress(filename, 100);
   return fullBytes;
 }
 
@@ -148,17 +160,20 @@ async function ensureModelLoaded(from, to) {
     service = new wasmModule.BlockingService({ cacheSize: 2000 });
   }
 
+  // Агрегируем прогресс по всем файлам модели
+  const fileProgress = new Map();
   const reportProgress = (file, percent) => {
-    self.postMessage({ type: 'progress', pair: key, file, percent });
+    fileProgress.set(file, percent);
+    const vals = Array.from(fileProgress.values());
+    const avg = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
+    self.postMessage({ type: 'progress', pair: key, file, percent: avg });
   };
 
-  // Загружаем модель и таблицу выравнивания
   const [modelBytes, lexBytes] = await Promise.all([
     fetchModelBinary(key, `model.${compact}.intgemm.alphas.bin`, reportProgress),
     fetchModelBinary(key, `lex.50.50.${compact}.s2t.bin`, reportProgress),
   ]);
 
-  // Словарь в репозитории бывает либо общим (vocab.xy.spm), либо раздельным (srcvocab / trgvocab)
   const vocabs = new wasmModule.AlignedMemoryList();
   try {
     const sharedVocab = await fetchModelBinary(key, `vocab.${compact}.spm`, reportProgress);
@@ -203,30 +218,46 @@ async function ensureModelLoaded(from, to) {
 function runTranslation(model, texts) {
   const vecTexts = new wasmModule.VectorString();
   const vecOptions = new wasmModule.VectorResponseOptions();
+  let responses = null;
 
-  for (let i = 0; i < texts.length; i++) {
-    vecTexts.push_back(texts[i]);
-    vecOptions.push_back({ qualityScores: false, alignment: false, html: false });
+  try {
+    for (let i = 0; i < texts.length; i++) {
+      vecTexts.push_back(texts[i]);
+      vecOptions.push_back({ qualityScores: false, alignment: false, html: false });
+    }
+
+    responses = service.translate(model, vecTexts, vecOptions);
+    const results = [];
+    for (let i = 0; i < responses.size(); i++) {
+      results.push(responses.get(i).getTranslatedText());
+    }
+    return results;
+  } finally {
+    try { vecTexts.delete(); } catch {}
+    try { vecOptions.delete(); } catch {}
+    if (responses) { try { responses.delete(); } catch {} }
   }
-
-  const responses = service.translate(model, vecTexts, vecOptions);
-  const results = [];
-
-  for (let i = 0; i < responses.size(); i++) {
-    results.push(responses.get(i).getTranslatedText());
-  }
-
-  vecTexts.delete();
-  vecOptions.delete();
-  responses.delete();
-
-  return results;
 }
 
 self.onmessage = async (event) => {
   const { id, type, from, to, texts } = event.data;
 
   try {
+    if (type === 'abort') {
+      lastAbortId = id;
+      self.postMessage({ id, result: true });
+      return;
+    }
+
+    if (type === 'clearCache') {
+      loadedModels.clear();
+      if ('caches' in self) {
+        await caches.delete(MODEL_CACHE_NAME);
+      }
+      self.postMessage({ id, result: true });
+      return;
+    }
+
     if (type === 'loadModel') {
       await ensureModelLoaded(from, to);
       self.postMessage({ id, result: true });
