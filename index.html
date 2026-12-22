@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Мультиязычный офлайн-переводчик PWA</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌐</text></svg>">
+  <link rel="manifest" href="manifest.json">
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 680px; margin: 20px auto; padding: 0 16px; line-height: 1.5; color: #1e293b; }
+    .card { border: 1px solid #cbd5e1; border-radius: 12px; padding: 16px; margin-bottom: 16px; background: #f8fafc; }
+    .row { display: flex; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
+    select, button { padding: 10px 14px; font-size: 15px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; }
+    select { flex: 1; min-width: 160px; }
+    button { background: #2563eb; color: #fff; border: none; cursor: pointer; font-weight: 500; }
+    button:hover:not(:disabled) { background: #1d4ed8; }
+    button:disabled { background: #94a3b8; cursor: not-allowed; }
+    button.icon-btn { flex: 0 0 auto; background: #e2e8f0; color: #1e293b; padding: 10px 12px; font-weight: bold; }
+    button.icon-btn:hover { background: #cbd5e1; }
+    button.secondary { background: #475569; }
+    textarea { width: 100%; box-sizing: border-box; height: 120px; padding: 12px; font-size: 16px; border-radius: 8px; border: 1px solid #cbd5e1; resize: vertical; font-family: inherit; }
+    #route-info { font-size: 13px; font-weight: 600; color: #0f172a; background: #e2e8f0; padding: 6px 10px; border-radius: 6px; margin-bottom: 8px; display: inline-block; }
+    #status { font-size: 14px; color: #475569; margin-top: 6px; }
+    #output { min-height: 90px; background: #fff; padding: 12px; border-radius: 8px; border: 1px solid #cbd5e1; white-space: pre-wrap; margin-top: 10px; }
+  </style>
+</head>
+<body>
+
+  <h2>Офлайн-переводчик (Автозагрузка + Мост)</h2>
+
+  <div class="card">
+    <div class="row">
+      <select id="src-lang" title="Язык оригинала"></select>
+      <button id="swap-btn" class="icon-btn" title="Поменять языки местами">⇄</button>
+      <select id="tgt-lang" title="Язык перевода"></select>
+    </div>
+
+    <div class="row">
+      <select id="engine-mode">
+        <option value="auto">Движок: Авто (Встроенный API → Bergamot)</option>
+        <option value="native">Только встроенный API браузера</option>
+        <option value="bergamot">Только Bergamot WASM</option>
+      </select>
+      <button id="download-btn">1. Скачать / подготовить пакет</button>
+    </div>
+
+    <div><span id="route-info">Маршрут: определяется...</span></div>
+    <div id="status">Выберите языки и нажмите «Скачать / подготовить пакет».</div>
+  </div>
+
+  <div class="card">
+    <textarea id="input-text" placeholder="Введите текст для перевода...">Привет! Этот переводчик умеет автоматически скачивать нужные языковые модели и переводить через английский мост, если прямой пары нет.</textarea>
+    <div class="row" style="margin-top: 10px;">
+      <button id="translate-btn">2. Перевести</button>
+      <button id="stop-btn" class="secondary" disabled>Стоп</button>
+    </div>
+    <div id="output">Здесь появится перевод...</div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

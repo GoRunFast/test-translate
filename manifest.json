@@ -1,0 +1,9 @@
+{
+  "name": "Офлайн-переводчик PWA",
+  "short_name": "Переводчик",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#2563eb",
+  "icons": []
+}
